@@ -56,6 +56,46 @@ def _count(field: str) -> None:
         _stats[field] += 1
 
 
+# Верхний предел тела запроса. Защита от чтения бесконечного потока;
+# обычные chat-completion запросы намного меньше.
+MAX_BODY_BYTES = 32 * 1024 * 1024
+
+
+def _read_chunked(reader) -> bytes:
+    """Читает тело запроса с Transfer-Encoding: chunked.
+
+    BaseHTTPRequestHandler не декодирует его сам. Формат: размер чанка в
+    hex, затем данные и CRLF; нулевой чанк завершает тело.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        line = reader.readline(65536)
+        if not line:
+            break
+        size_text = line.split(b";", 1)[0].strip()
+        try:
+            size = int(size_text, 16)
+        except ValueError:
+            break
+        if size == 0:
+            # После нулевого чанка идут trailer-заголовки до пустой строки.
+            while True:
+                trailer = reader.readline(65536)
+                if trailer in (b"\r\n", b"\n", b""):
+                    break
+            break
+        total += size
+        if size < 0 or total > MAX_BODY_BYTES:
+            raise ValueError("тело запроса превышает допустимый размер")
+        chunk = reader.read(size)
+        if len(chunk) != size:
+            raise ValueError("неполный чанк тела запроса")
+        chunks.append(chunk)
+        reader.read(2)  # CRLF после данных чанка
+    return b"".join(chunks)
+
+
 def _snapshot() -> dict:
     with _stats_lock:
         requests = _stats["requests"]
@@ -135,7 +175,17 @@ class RelayHandler(BaseHTTPRequestHandler):
             length = int(length_raw)
         except ValueError:
             length = 0
-        body = self.rfile.read(length) if length > 0 else None
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+        try:
+            if "chunked" in transfer_encoding:
+                body = _read_chunked(self.rfile)
+            else:
+                body = self.rfile.read(length) if length > 0 else None
+        except ValueError as error:
+            _count("errors")
+            log(f"некорректное тело запроса: {error}")
+            self._send_json(400, {"error": "bad request body", "detail": str(error)})
+            return
 
         headers: dict[str, str] = {}
         for name, value in self.headers.items():
@@ -192,14 +242,15 @@ class RelayHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
 
-            while True:
-                # read1 отдаёт уже полученные байты, не дожидаясь 8 КБ.
-                # Это важно для SSE и других потоковых ответов.
-                chunk = upstream.read1(8192)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                self.wfile.flush()
+            if self.command != "HEAD":
+                while True:
+                    # read1 отдаёт уже полученные байты, не дожидаясь 8 КБ.
+                    # Это важно для SSE и других потоковых ответов.
+                    chunk = upstream.read1(8192)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             # Клиент закрыл соединение — это не ошибка ретранслятора.
             pass
