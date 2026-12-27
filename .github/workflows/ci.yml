@@ -1,0 +1,40 @@
+# Проверка retro-slave-module на каждый push в main и на каждый pull_request.
+#
+# Проверки офлайн: upstream Token Harbor подменяется заглушкой внутри
+# check_api.py, токены и сеть не нужны. Зависимостей Python нет —
+# только стандартная библиотека.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  retro-slave:
+    name: retro-slave checks / Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Забрать репозиторий
+        uses: actions/checkout@v4
+
+      - name: Поставить Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Скомпилировать файлы
+        run: python -m py_compile relay.py check_api.py
+
+      - name: Офлайн-проверки ретранслятора
+        run: python check_api.py

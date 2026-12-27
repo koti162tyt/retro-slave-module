@@ -72,12 +72,12 @@ def _read_chunked(reader) -> bytes:
     while True:
         line = reader.readline(65536)
         if not line:
-            break
+            raise ValueError("неожиданный конец chunked-тела")
         size_text = line.split(b";", 1)[0].strip()
         try:
             size = int(size_text, 16)
         except ValueError:
-            break
+            raise ValueError("некорректный размер чанка") from None
         if size == 0:
             # После нулевого чанка идут trailer-заголовки до пустой строки.
             while True:
@@ -91,8 +91,9 @@ def _read_chunked(reader) -> bytes:
         chunk = reader.read(size)
         if len(chunk) != size:
             raise ValueError("неполный чанк тела запроса")
+        if reader.read(2) not in (b"\r\n", b"\n"):
+            raise ValueError("после данных чанка нет CRLF")
         chunks.append(chunk)
-        reader.read(2)  # CRLF после данных чанка
     return b"".join(chunks)
 
 
@@ -184,6 +185,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         except ValueError as error:
             _count("errors")
             log(f"некорректное тело запроса: {error}")
+            self.close_connection = True
             self._send_json(400, {"error": "bad request body", "detail": str(error)})
             return
 

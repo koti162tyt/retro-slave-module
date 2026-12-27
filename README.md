@@ -55,3 +55,15 @@ X-Panel-Token: <внутренний токен модуля>
 
 Внешних зависимостей нет: модуль работает на стандартной библиотеке
 Python. Устанавливать пакеты и иметь доступ к PyPI не нужно.
+
+## Проверка
+
+Офлайн, без токенов и сети — upstream Token Harbor подменяется заглушкой:
+
+```bash
+python -m py_compile relay.py check_api.py
+python check_api.py
+```
+
+Эти же команды объявлены в `checks` в `module.yaml` и запускаются
+workflow `.github/workflows/ci.yml` на Python 3.11 и 3.12.

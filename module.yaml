@@ -19,3 +19,11 @@ web: true
 # Без этой строки /m/<ключ>/... требует ?token=<админский токен> и клиент
 # получает 403.
 public: true
+
+# Проверки модуля для CI ядра Collibri. Офлайн: без токенов и без сети —
+# upstream Token Harbor подменяется заглушкой внутри check_api.py.
+checks:
+  - name: compile
+    run: python -m py_compile relay.py check_api.py
+  - name: api
+    run: python check_api.py
