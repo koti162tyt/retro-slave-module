@@ -32,12 +32,22 @@ Authorization: Bearer <ключ Token Harbor>
 а передаёт его в Token Harbor; поэтому любой запрос расходует API-ключ того,
 кто его отправил.
 
-Внутри панели другие модули могут обращаться к ретранслятору через шину:
+Внутри панели другие модули могут обращаться к ретранслятору через шину.
+Например, `gh-tg-ai-module` берёт ответы модели так:
 
 ```
-POST /link/call/retro-slave-module/v1/chat/completions
-X-Panel-Token: <внутренний токен модуля>
+POST {PANEL_URL}/link/call/retro-slave-module/v1/chat/completions
+X-Panel-Token: <PANEL_INTERNAL_TOKEN>
+X-Panel-Module: gh-tg-ai-module
+Authorization: Bearer <ключ Token Harbor>
+Content-Type: application/json
 ```
+
+Панель проверяет `X-Panel-Token`, убирает префикс `/link/call/retro-slave-module`
+и переправляет запрос на локальный порт ретранслятора. Заголовок
+`Authorization` доходит до Token Harbor без изменений; тело запроса и ответ
+передаются целиком. Заголовки `X-Panel-*` и параметр `panel_token` в
+Token Harbor не пересылаются.
 
 ## Локальные пути модуля
 
@@ -47,9 +57,9 @@ X-Panel-Token: <внутренний токен модуля>
 | `GET` | `/stats` | счётчики запросов, ошибок и время работы |
 | любые, включая `HEAD` | `/{path}` | пересылка запроса в Token Harbor |
 
-Ответ передаётся потоком на участке «модуль → Token Harbor». Прокси
-`collibri` буферизует ответ целиком, поэтому наружу он придёт одним куском,
-а не SSE-потоком по мере генерации.
+Ответ передаётся потоком и на участке «модуль → Token Harbor», и через
+прокси `collibri`: оба читают тело через `read1()` и отдают куски сразу,
+поэтому SSE-стрим (`stream: true`) работает.
 
 ## Зависимости
 

@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 SERVICE_NAME = "Token Harbor Relay"
 UPSTREAM_HOST = "tokenharbor.ai"
@@ -39,6 +39,45 @@ HOP_BY_HOP = {
     "host",
     "content-length",
 }
+
+# Заголовки панели Collibri: ими модули общаются с шиной и панелью.
+# В Token Harbor они уходить не должны — это внутренние данные панели.
+PANEL_HEADER_PREFIX = "x-panel-"
+
+# Query-параметр панели с внутренним токеном: в upstream не пересылаем.
+PANEL_QUERY_PARAMS = {"panel_token"}
+
+
+def _forward_headers(items) -> dict[str, str]:
+    """Заголовки запроса, которые можно отправлять в Token Harbor."""
+    headers: dict[str, str] = {}
+    for name, value in items:
+        lower = name.lower()
+        if lower in HOP_BY_HOP:
+            continue
+        if lower == "accept-encoding":
+            continue
+        if lower.startswith(PANEL_HEADER_PREFIX):
+            continue
+        headers[name] = value
+    # Просим несжатый ответ, чтобы поток можно было отдавать как есть.
+    headers["Accept-Encoding"] = "identity"
+    return headers
+
+
+def _forward_target(raw_path: str) -> str:
+    """Путь с query для upstream без служебных параметров панели."""
+    target = raw_path if raw_path.startswith("/") else f"/{raw_path}"
+    parts = urlsplit(target)
+    if not parts.query:
+        return target
+    query = [
+        (name, value)
+        for name, value in parse_qsl(parts.query, keep_blank_values=True)
+        if name not in PANEL_QUERY_PARAMS
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
 
 _stats_lock = threading.Lock()
 _stats = {
@@ -189,19 +228,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "bad request body", "detail": str(error)})
             return
 
-        headers: dict[str, str] = {}
-        for name, value in self.headers.items():
-            lower = name.lower()
-            if lower in HOP_BY_HOP:
-                continue
-            if lower == "accept-encoding":
-                continue
-            headers[name] = value
-
-        # Просим несжатый ответ, чтобы поток можно было отдавать как есть.
-        headers["Accept-Encoding"] = "identity"
-
-        target = self.path if self.path.startswith("/") else f"/{self.path}"
+        headers = _forward_headers(self.headers.items())
+        target = _forward_target(self.path)
 
         connection = http.client.HTTPSConnection(
             UPSTREAM_HOST,

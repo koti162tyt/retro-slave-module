@@ -359,6 +359,123 @@ def test_http_routes() -> None:
         thread.join(timeout=5)
 
 
+def test_link_call_scenario() -> None:
+    """Сценарий «gh-tg-ai → шина панели → relay → Token Harbor» без сети.
+
+    Панель при вызове соседа передаёт X-Panel-Token и X-Panel-Module,
+    а клиентский ключ — в Authorization. Relay обязан донести до upstream
+    метод, путь /v1/chat/completions, тело и Authorization, но не отдавать
+    наружу заголовки панели и служебный panel_token.
+    """
+    reset_stats()
+    server = relay.RelayServer(("127.0.0.1", 0), relay.RelayHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    request_body = json.dumps({
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": "Коротко о событии"},
+            {"role": "user", "content": "Issue #1: проверка"},
+        ],
+        "temperature": 0.3,
+        "max_tokens": 400,
+        "stream": False,
+    }, ensure_ascii=False).encode("utf-8")
+    upstream_body = json.dumps({
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "КРАТКО: тест\nСОВЕТ: ok"},
+                "finish_reason": "stop",
+            }
+        ],
+    }, ensure_ascii=False).encode("utf-8")
+
+    try:
+        # Как панель: /link/call/retro-slave-module/v1/chat/completions
+        # → на локальный порт модуля приходит /v1/chat/completions.
+        with fake_upstream(lambda: FakeResponse(
+            200,
+            [("Content-Type", "application/json"),
+             ("Content-Length", str(len(upstream_body)))],
+            [upstream_body[:10], upstream_body[10:]],
+        )) as calls:
+            status, headers, body = http_request(
+                port, "POST", "/v1/chat/completions?panel_token=secret",
+                data=request_body,
+                headers={
+                    "Authorization": "Bearer token-harbor-key",
+                    "Content-Type": "application/json",
+                    "X-Panel-Token": "panel-internal-secret",
+                    "X-Panel-Module": "gh-tg-ai-module",
+                },
+            )
+            sent = calls[-1]
+            check(
+                "шина → relay: /v1/chat/completions доходит до upstream",
+                status == 200
+                and sent["method"] == "POST"
+                and sent["target"] == "/v1/chat/completions",
+                f"{status} {sent!r}",
+            )
+            check(
+                "шина → relay: тело запроса сохранено байт в байт",
+                sent["body"] == request_body,
+                f"было {request_body[:80]!r}, ушло {sent['body']!r}",
+            )
+            check(
+                "шина → relay: Authorization клиента доходит до upstream",
+                hget(sent["headers"], "Authorization") == "Bearer token-harbor-key",
+                repr(sent["headers"]),
+            )
+            check(
+                "шина → relay: заголовки панели не утекают в upstream",
+                hget(sent["headers"], "X-Panel-Token") is None
+                and hget(sent["headers"], "X-Panel-Module") is None,
+                repr(sent["headers"]),
+            )
+            check(
+                "шина → relay: panel_token убран из query upstream",
+                sent["target"] == "/v1/chat/completions"
+                and hget(sent["headers"], "Content-Type") == "application/json",
+                f"target={sent['target']!r} headers={sent['headers']!r}",
+            )
+            check(
+                "шина → relay: ответ upstream доставлен целиком",
+                body == upstream_body
+                and json.loads(body)["choices"][0]["message"]["content"].startswith("КРАТКО"),
+                f"{status} {body[:200]!r}",
+            )
+            check(
+                "шина → relay: Content-Type ответа сохранён",
+                hget(headers, "Content-Type") == "application/json",
+                repr(headers),
+            )
+
+        # Клиентский заголовок не должен подменяться заголовком панели.
+        with fake_upstream(lambda: FakeResponse(200, [], [b""])) as calls:
+            http_request(
+                port, "POST", "/v1/chat/completions", data=b"{}",
+                headers={
+                    "Authorization": "Bearer correct-key",
+                    "X-Panel-Token": "panel-internal-secret",
+                },
+            )
+            check(
+                "шина → relay: Authorization не перетирается X-Panel-Token",
+                hget(calls[-1]["headers"], "Authorization") == "Bearer correct-key",
+                repr(calls[-1]["headers"]),
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def wait_health(port: int, proc: subprocess.Popen, timeout: float = 20.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -441,6 +558,7 @@ def main() -> int:
     test_read_chunked()
     test_snapshot()
     test_http_routes()
+    test_link_call_scenario()
     test_env()
 
     print("ИТОГ:", "все проверки прошли" if not fails else f"ПРОВАЛОВ: {len(fails)}", flush=True)
